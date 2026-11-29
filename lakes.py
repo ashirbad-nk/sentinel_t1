@@ -325,6 +325,7 @@ def fetch(shard: int, nshards: int):
 
 def dem_elev(lat: float, lon: float) -> float:
     """Copernicus DEM 30 m value at a point (via PC COG windowed read)."""
+    import numpy as np
     import planetary_computer as pc
     import rasterio
     from rasterio.warp import transform
@@ -349,6 +350,7 @@ def dem_elev(lat: float, lon: float) -> float:
 
 def analyse():
     import numpy as np
+    import math
     manifest = json.loads((OUT / "manifest.json").read_text())
     summary = {}
     for slug, info in manifest.items():
