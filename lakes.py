@@ -116,8 +116,8 @@ def read_nisar_grid(url: str, lat: float, lon: float, half_km: int):
 
 
 def read_nisar_window(url, lat, lon, half_km):
-    hh, hv, epsg, *_ = read_nisar_grid(url, lat, lon, half_km)
-    return hh, hv, epsg
+    hh, hv, epsg, tr, xs, ys = read_nisar_grid(url, lat, lon, half_km)
+    return hh, hv, epsg, tr
 
 
 def calibrate():
@@ -246,6 +246,74 @@ def get_threshold(slug: str) -> float:
     return -20.0
 
 
+def build_masks():
+    """Create a permanent-water footprint per lake from JRC Global Surface Water.
+
+    Pixels with occurrence >= 50 (water >50% of 1984-2019) define where the lake
+    actually is. This replaces the crude circle and stops false water detection
+    on nearby ponds / dark urban patches.
+    """
+    import math
+    import numpy as np
+    import planetary_computer as pc
+    import rasterio
+    import rasterio.windows
+    from pystac_client import Client
+    from rasterio.warp import reproject
+
+    cat = Client.open("https://planetarycomputer.microsoft.com/api/stac/v1")
+    manifest = json.loads((OUT / "manifest.json").read_text())
+    masks = OUT / "masks"
+    masks.mkdir(exist_ok=True)
+    for slug, info in manifest.items():
+        lat, lon, half = info["lat"], info["lon"], info["half_km"]
+        dlat = half / 111.32
+        dlon = half / (111.32 * math.cos(math.radians(lat)))
+        bb = (lon - dlon, lat - dlat, lon + dlon, lat + dlat)
+        items = list(cat.search(collections=["jrc-gsw"], bbox=bb, limit=5).items())
+        if not items:
+            print(f"  {slug}: no GSW tile"); continue
+        it = pc.sign(items[0])
+        try:
+            with rasterio.open(it.assets["occurrence"].href) as src:
+                win = rasterio.windows.from_bounds(*bb, transform=src.transform)
+                occ = src.read(1, window=win, boundless=True, fill_value=0)
+                src_tr = src.window_transform(win)
+                src_crs = src.crs
+        except Exception as exc:
+            print(f"  {slug}: GSW read failed {exc}"); continue
+        # Save the GSW water mask as a GEOREFERENCED GeoTIFF in its native
+        # geographic grid. At use time it is reprojected onto each granule's
+        # grid — granules vary between 10 m / 20 m pixels.
+        src_mask = (occ >= 50).astype("uint8")
+        out = masks / f"{slug}_gsw.tif"
+        with rasterio.open(out, "w", driver="GTiff", width=src_mask.shape[1],
+                           height=src_mask.shape[0], count=1, dtype="uint8",
+                           crs=src_crs, transform=src_tr, nodata=0) as dst:
+            dst.write(src_mask, 1)
+        print(f"  {slug:32s} footprint {int(src_mask.sum())} px @ {abs(src_tr.a):.4f}deg -> {out.name}")
+    print(f"Masks -> outputs/lakes/masks/")
+
+
+def get_mask(slug: str, tr, crs: str, shape):
+    """Load the GSW footprint and reproject onto a granule's grid."""
+    import numpy as np
+    import rasterio
+    from rasterio.warp import reproject
+
+    p = OUT / "masks" / f"{slug}_gsw.tif"
+    if not p.exists():
+        return None
+    dst = np.zeros(shape, dtype="uint8")
+    try:
+        with rasterio.open(p) as src:
+            reproject(src.read(1), dst, src_transform=src.transform, src_crs=src.crs,
+                      dst_transform=tr, dst_crs=crs, resampling=0)
+    except Exception:
+        return None
+    return dst.astype(bool)
+
+
 def fetch(shard: int, nshards: int):
     import numpy as np
     from nisar_play import open_datatree, resolve_signed, subset_to_aoi
@@ -269,7 +337,7 @@ def fetch(shard: int, nshards: int):
             continue
         try:
             try:
-                hh_db, hv_db, _ = read_nisar_window(url, lat, lon, half)
+                hh_db, hv_db, epsg, ntr = read_nisar_window(url, lat, lon, half)
             except ValueError as exc:
                 if "no AOI coverage" in str(exc):
                     msg = f"{slug} {date} SKIP no coverage [{i+1}/{len(tasks)}]"
@@ -283,17 +351,21 @@ def fetch(shard: int, nshards: int):
                 raise ValueError("too few pixels")
             thr = get_threshold(slug)
             water = valid & (hh_db < thr)
-            # Restrict to the lake basin (circle of known radius around centre).
-            # This removes dark shadows / urban patches far from the actual lake.
-            yy, xx = np.indices(hh_db.shape)
-            cy, cx = hh_db.shape[0] / 2, hh_db.shape[1] / 2
-            # pixel size in metres from the window: half_km*1000 = half the window
-            res_m = (half * 1000) / cy
-            dist = np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2) * res_m
-            water = water & (dist <= radius * 1000)
+            # Restrict to the REAL lake footprint from JRC Global Surface Water.
+            # Falls back to the old circle if no mask was built.
+            mask = get_mask(slug, ntr, f"EPSG:{epsg}", hh_db.shape)
+            if mask is not None:
+                basin = mask
+            else:
+                yy, xx = np.indices(hh_db.shape)
+                cy, cx = hh_db.shape[0] / 2, hh_db.shape[1] / 2
+                res_m = (half * 1000) / cy
+                dist = np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2) * res_m
+                basin = dist <= radius * 1000
+            water = water & basin
             frac = float(water.sum()) / float(valid.sum())
-            # pixel size from grid resolution: assume 10 m for HHHH
-            cell = 10.0
+            # pixel size from window extent / pixel count (HHHH can be 10/20/40 m)
+            cell = (half * 2 * 1000) / hh_db.shape[1]
             area_km2 = float(water.sum()) * cell * cell / 1e6
             rec = {"date": date, "water_pixels": int(water.sum()),
                    "valid_pixels": int(valid.sum()), "water_frac": round(frac, 5),
@@ -431,6 +503,7 @@ def present():
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--build-manifest", action="store_true")
+    ap.add_argument("--build-masks", action="store_true")
     ap.add_argument("--calibrate", action="store_true")
     ap.add_argument("--fetch", action="store_true")
     ap.add_argument("--shard", type=int, default=0)
@@ -439,6 +512,7 @@ def main():
     ap.add_argument("--present", action="store_true")
     args = ap.parse_args()
     if args.build_manifest: build_manifest()
+    elif args.build_masks: build_masks()
     elif args.calibrate: calibrate()
     elif args.fetch: fetch(args.shard, args.nshards)
     elif args.analyse: analyse()
